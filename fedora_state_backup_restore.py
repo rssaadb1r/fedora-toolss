@@ -13,6 +13,7 @@ import datetime as dt
 import getpass
 import json
 import os
+import pwd
 import shutil
 import socket
 import subprocess
@@ -25,9 +26,20 @@ MANIFEST_DEFAULT = "fedora_state_manifest.json"
 
 DOTFILES_DEFAULT = [
     "~/.bashrc",
+    "~/.bash_profile",
+    "~/.bash_aliases",
+    "~/.profile",
     "~/.zshrc",
+    "~/.config/fish/config.fish",
     "~/.chromaterm.yml",
     "~/.config/terminator/config",
+    "~/.config/starship.toml",
+    "~/.gitconfig",
+    "~/.tmux.conf",
+    "~/.vimrc",
+    "~/.config/nvim/init.lua",
+    "~/.config/nvim/init.vim",
+    "~/.ssh/config",
 ]
 
 
@@ -120,6 +132,31 @@ def write_json(path: Path, data: dict[str, Any]) -> None:
 
 def sorted_unique(items: list[str]) -> list[str]:
     return sorted({item.strip() for item in items if item and item.strip()})
+
+
+def invoking_user_home() -> tuple[str, Path]:
+    sudo_user = os.environ.get("SUDO_USER")
+    if sudo_user and sudo_user != "root":
+        try:
+            entry = pwd.getpwnam(sudo_user)
+        except KeyError:
+            warning(f"SUDO_USER={sudo_user!r} is not a local account; falling back to current user.")
+        else:
+            return entry.pw_name, Path(entry.pw_dir)
+
+    try:
+        entry = pwd.getpwuid(os.getuid())
+    except KeyError:
+        return getpass.getuser(), Path.home()
+    return entry.pw_name, Path(entry.pw_dir)
+
+
+def expand_user_path(raw_path: str, home: Path) -> Path:
+    if raw_path == "~":
+        return home
+    if raw_path.startswith("~/"):
+        return home / raw_path[2:]
+    return Path(raw_path).expanduser()
 
 
 def collect_dnf_userinstalled() -> list[str]:
@@ -225,40 +262,50 @@ def collect_dconf_dump() -> str:
     return result.stdout
 
 
-def collect_dotfiles(paths: list[str]) -> dict[str, str]:
+def collect_dotfiles(paths: list[str], home: Path) -> dict[str, str]:
     dotfiles: dict[str, str] = {}
     for raw_path in paths:
-        path = Path(raw_path).expanduser()
+        path = expand_user_path(raw_path, home)
+        display_path = raw_path
+        if not raw_path.startswith("~"):
+            try:
+                display_path = f"~/{path.relative_to(home)}"
+            except ValueError:
+                display_path = raw_path
         if not path.exists():
-            warning(f"Dotfile does not exist; skipping: {raw_path}")
+            warning(f"Dotfile does not exist; skipping: {display_path}")
             continue
         if not path.is_file():
-            warning(f"Dotfile path is not a regular file; skipping: {raw_path}")
+            warning(f"Dotfile path is not a regular file; skipping: {display_path}")
             continue
         try:
-            dotfiles[raw_path] = path.read_text(encoding="utf-8")
-            success(f"Collected dotfile: {raw_path}")
+            dotfiles[display_path] = path.read_text(encoding="utf-8")
+            success(f"Collected dotfile: {display_path}")
         except UnicodeDecodeError:
-            warning(f"Dotfile is not valid UTF-8; skipping: {raw_path}")
+            warning(f"Dotfile is not valid UTF-8; skipping: {display_path}")
         except OSError as exc:
-            warning(f"Could not read dotfile {raw_path}: {exc}")
+            warning(f"Could not read dotfile {display_path}: {exc}")
     return dotfiles
 
 
 def backup(manifest_path: Path, dotfiles: list[str]) -> None:
+    username, home = invoking_user_home()
     info(f"Writing Fedora state manifest to: {manifest_path}")
+    if os.geteuid() == 0 and username != "root":
+        info(f"Collecting user dotfiles from {home} for sudo-invoking user: {username}")
     manifest = {
         "manifest_version": 1,
-        "created_at_utc": dt.datetime.now(dt.UTC).isoformat(),
+        "created_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "hostname": socket.gethostname(),
-        "user": getpass.getuser(),
+        "user": username,
+        "home": str(home),
         "dnf_userinstalled_packages": collect_dnf_userinstalled(),
         "flatpak_apps": collect_flatpak_apps(),
         "pipx_apps": collect_pipx_apps(),
         "gnome": {
             "dconf_dump": collect_dconf_dump(),
         },
-        "dotfiles": collect_dotfiles(dotfiles),
+        "dotfiles": collect_dotfiles(dotfiles, home),
     }
     write_json(manifest_path, manifest)
     success(f"Backup complete: {manifest_path}")
@@ -402,8 +449,9 @@ def restore_dotfiles(dotfiles: dict[str, str]) -> None:
         error("Refusing to recreate dotfiles as root. Re-run restore as your normal user; DNF operations will prompt for sudo.")
         return
 
+    home = Path.home()
     for raw_path, content in dotfiles.items():
-        path = Path(raw_path).expanduser()
+        path = expand_user_path(raw_path, home)
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
