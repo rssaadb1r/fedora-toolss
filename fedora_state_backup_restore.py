@@ -84,6 +84,25 @@ def run_command(
     )
 
 
+def run_command_as_user(
+    command: list[str],
+    username: str,
+    home: Path,
+    *,
+    input_text: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    if os.geteuid() == 0 and username != "root" and command_exists("runuser"):
+        env = [
+            "env",
+            f"HOME={home}",
+            f"USER={username}",
+            f"LOGNAME={username}",
+            f"PATH={os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin')}",
+        ]
+        return run_command(["runuser", "-u", username, "--", *env, *command], input_text=input_text)
+    return run_command(command, input_text=input_text)
+
+
 def command_exists(command: str) -> bool:
     return shutil.which(command) is not None
 
@@ -159,6 +178,21 @@ def expand_user_path(raw_path: str, home: Path) -> Path:
     return Path(raw_path).expanduser()
 
 
+def user_display_path(path: Path, home: Path) -> str:
+    try:
+        return f"~/{path.relative_to(home)}"
+    except ValueError:
+        return str(path)
+
+
+def record_value(record: dict[str, str], *keys: str) -> str:
+    for key in keys:
+        value = record.get(key, "")
+        if value:
+            return value
+    return ""
+
+
 def collect_dnf_userinstalled() -> list[str]:
     if not require_command("dnf"):
         return []
@@ -198,25 +232,32 @@ def collect_dnf_userinstalled() -> list[str]:
     return []
 
 
-def collect_flatpak_apps() -> list[str]:
+def collect_flatpak_apps(username: str, home: Path) -> list[str]:
     if not require_command("flatpak"):
         return []
 
-    result = run_command(["flatpak", "list", "--app", "--columns=application"])
-    if result.returncode != 0:
-        warning(f"Flatpak list failed: {result.stderr.strip()}")
-        return []
+    apps: list[str] = []
+    for scope in ("user", "system"):
+        result = run_command_as_user(
+            ["flatpak", "list", "--app", f"--{scope}", "--columns=application"],
+            username,
+            home,
+        )
+        if result.returncode != 0:
+            warning(f"Flatpak {scope} list failed: {result.stderr.strip()}")
+            continue
+        apps.extend(result.stdout.splitlines())
 
-    apps = sorted_unique(result.stdout.splitlines())
+    apps = sorted_unique(apps)
     success(f"Collected {len(apps)} Flatpak applications.")
     return apps
 
 
-def collect_pipx_apps() -> list[str]:
+def collect_pipx_apps(username: str, home: Path) -> list[str]:
     if not require_command("pipx"):
         return []
 
-    result = run_command(["pipx", "list", "--json"])
+    result = run_command_as_user(["pipx", "list", "--json"], username, home)
     if result.returncode != 0:
         warning(f"pipx list failed: {result.stderr.strip()}")
         return []
@@ -247,6 +288,166 @@ def collect_pipx_apps() -> list[str]:
     apps = sorted_unique(apps)
     success(f"Collected {len(apps)} pipx applications.")
     return apps
+
+
+def collect_pip_user_apps(username: str, home: Path) -> list[str]:
+    if not require_command("python3"):
+        return []
+    if not (home / ".local" / "lib").exists():
+        return []
+
+    result = run_command_as_user(
+        ["python3", "-m", "pip", "list", "--user", "--format=freeze"],
+        username,
+        home,
+    )
+    if result.returncode != 0:
+        warning(f"pip user package list failed: {result.stderr.strip()}")
+        return []
+
+    packages: list[str] = []
+    for line in result.stdout.splitlines():
+        value = line.strip()
+        if value and "==" in value:
+            packages.append(value)
+    packages = sorted_unique(packages)
+    success(f"Collected {len(packages)} user pip packages.")
+    return packages
+
+
+def collect_cargo_apps(home: Path) -> list[str]:
+    crates_path = home / ".cargo" / ".crates2.json"
+    if not crates_path.is_file():
+        return []
+
+    try:
+        data = json.loads(crates_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        warning(f"Could not parse cargo installs from {crates_path}: {exc}")
+        return []
+
+    installs = data.get("installs", {}) if isinstance(data, dict) else {}
+    if not isinstance(installs, dict):
+        warning("Unexpected cargo .crates2.json format; expected an 'installs' object.")
+        return []
+
+    crates: list[str] = []
+    for spec in installs:
+        name = str(spec).split()[0] if str(spec).split() else ""
+        if name:
+            crates.append(name)
+    crates = sorted_unique(crates)
+    success(f"Collected {len(crates)} cargo-installed applications.")
+    return crates
+
+
+def collect_npm_global_apps(username: str, home: Path) -> list[str]:
+    if not require_command("npm"):
+        return []
+
+    prefix_result = run_command_as_user(["npm", "config", "get", "prefix"], username, home)
+    if prefix_result.returncode != 0:
+        warning(f"npm prefix lookup failed: {prefix_result.stderr.strip()}")
+        return []
+
+    prefix = prefix_result.stdout.strip()
+    if not prefix or prefix == "undefined":
+        return []
+
+    prefix_path = Path(prefix).expanduser()
+    try:
+        prefix_path.relative_to(home)
+    except ValueError:
+        warning(f"Skipping npm global packages outside the user home: {prefix}")
+        return []
+
+    list_result = run_command_as_user(["npm", "list", "-g", "--depth=0", "--json"], username, home)
+    if list_result.returncode != 0 and not list_result.stdout.strip():
+        warning(f"npm global package list failed: {list_result.stderr.strip()}")
+        return []
+
+    try:
+        data = json.loads(list_result.stdout or "{}")
+    except json.JSONDecodeError as exc:
+        warning(f"Could not parse npm global package list: {exc}")
+        return []
+
+    dependencies = data.get("dependencies", {}) if isinstance(data, dict) else {}
+    if not isinstance(dependencies, dict):
+        return []
+
+    packages = sorted_unique([name for name in dependencies if name != "npm"])
+    success(f"Collected {len(packages)} npm global packages.")
+    return packages
+
+
+def collect_snap_apps() -> list[str]:
+    if not require_command("snap"):
+        return []
+
+    result = run_command(["snap", "list", "--color=never"])
+    if result.returncode != 0:
+        warning(f"snap list failed: {result.stderr.strip()}")
+        return []
+
+    apps: list[str] = []
+    for index, line in enumerate(result.stdout.splitlines()):
+        if index == 0:
+            continue
+        fields = line.split()
+        if fields:
+            apps.append(fields[0])
+    apps = sorted_unique(apps)
+    success(f"Collected {len(apps)} Snap applications.")
+    return apps
+
+
+def collect_appimages(home: Path) -> list[dict[str, str]]:
+    appimages: list[dict[str, str]] = []
+    for root in [
+        home / "Applications",
+        home / "AppImages",
+        home / ".local" / "bin",
+        home / "bin",
+    ]:
+        if not root.is_dir():
+            continue
+        for path in sorted(root.iterdir()):
+            if path.is_file() and path.suffix.lower() == ".appimage":
+                appimages.append({"name": path.name, "path": user_display_path(path, home)})
+
+    success(f"Collected {len(appimages)} AppImage applications.")
+    return appimages
+
+
+def collect_custom_bins(home: Path) -> list[dict[str, str]]:
+    custom_bins: list[dict[str, str]] = []
+    for root in [home / ".local" / "bin", home / "bin"]:
+        if not root.is_dir():
+            continue
+        for path in sorted(root.iterdir()):
+            if path.is_file() and os.access(path, os.X_OK) and path.suffix.lower() != ".appimage":
+                custom_bins.append({"name": path.name, "path": user_display_path(path, home)})
+
+    success(f"Collected {len(custom_bins)} custom user binaries.")
+    return custom_bins
+
+
+def collect_user_applications(username: str, home: Path) -> dict[str, list[str] | list[dict[str, str]]]:
+    applications = {
+        "dnf": collect_dnf_userinstalled(),
+        "flatpak": collect_flatpak_apps(username, home),
+        "pipx": collect_pipx_apps(username, home),
+        "pip_user": collect_pip_user_apps(username, home),
+        "cargo": collect_cargo_apps(home),
+        "npm_global": collect_npm_global_apps(username, home),
+        "snap": collect_snap_apps(),
+        "appimages": collect_appimages(home),
+        "custom_bins": collect_custom_bins(home),
+    }
+    count = sum(len(items) for items in applications.values())
+    success(f"Collected {count} user application entries.")
+    return applications
 
 
 def collect_dconf_dump() -> str:
@@ -293,15 +494,17 @@ def backup(manifest_path: Path, dotfiles: list[str]) -> None:
     info(f"Writing Fedora state manifest to: {manifest_path}")
     if os.geteuid() == 0 and username != "root":
         info(f"Collecting user dotfiles from {home} for sudo-invoking user: {username}")
+    applications = collect_user_applications(username, home)
     manifest = {
         "manifest_version": 1,
         "created_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "hostname": socket.gethostname(),
         "user": username,
         "home": str(home),
-        "dnf_userinstalled_packages": collect_dnf_userinstalled(),
-        "flatpak_apps": collect_flatpak_apps(),
-        "pipx_apps": collect_pipx_apps(),
+        "applications": applications,
+        "dnf_userinstalled_packages": applications["dnf"],
+        "flatpak_apps": applications["flatpak"],
+        "pipx_apps": applications["pipx"],
         "gnome": {
             "dconf_dump": collect_dconf_dump(),
         },
@@ -390,26 +593,71 @@ def phase_dnf_packages(packages: list[str]) -> None:
         install_one(sudo_prefix() + ["dnf", "install", "-y", package], f"DNF install {package}")
 
 
+def restore_packages_from_manifest(manifest: dict[str, Any], key: str, legacy_key: str) -> list[str]:
+    applications = manifest.get("applications", {})
+    values = applications.get(key, []) if isinstance(applications, dict) else []
+    if not values:
+        values = manifest.get(legacy_key, [])
+    if not isinstance(values, list):
+        warning(f"Manifest {key} application list is invalid; treating as empty.")
+        return []
+    return [str(item) for item in values]
+
+
+def restore_records_from_manifest(manifest: dict[str, Any], key: str) -> list[dict[str, str]]:
+    applications = manifest.get("applications", {})
+    values = applications.get(key, []) if isinstance(applications, dict) else []
+    if not isinstance(values, list):
+        warning(f"Manifest {key} application list is invalid; treating as empty.")
+        return []
+
+    records: list[dict[str, str]] = []
+    for item in values:
+        if isinstance(item, dict):
+            records.append({str(k): str(v) for k, v in item.items()})
+        else:
+            records.append({"name": str(item)})
+    return records
+
+
 def flatpak_remote_args() -> list[str]:
     result = run_command(["flatpak", "remotes", "--columns=name"])
     remotes = {line.strip() for line in result.stdout.splitlines() if line.strip()} if result.returncode == 0 else set()
     return ["flathub"] if "flathub" in remotes else []
 
 
-def phase_sandboxed_apps(flatpak_apps: list[str], pipx_apps: list[str]) -> None:
-    flatpak_preview = ", ".join(flatpak_apps[:20])
-    pipx_preview = ", ".join(pipx_apps[:20])
-    if len(flatpak_apps) > 20:
-        flatpak_preview += f", ... ({len(flatpak_apps)} total)"
-    if len(pipx_apps) > 20:
-        pipx_preview += f", ... ({len(pipx_apps)} total)"
+def preview_list(items: list[str]) -> str:
+    preview = ", ".join(items[:20])
+    if len(items) > 20:
+        preview += f", ... ({len(items)} total)"
+    return preview or "(none)"
+
+
+def phase_user_applications(
+    flatpak_apps: list[str],
+    pipx_apps: list[str],
+    pip_user_apps: list[str],
+    cargo_apps: list[str],
+    npm_global_apps: list[str],
+    snap_apps: list[str],
+    appimages: list[dict[str, str]],
+    custom_bins: list[dict[str, str]],
+) -> None:
+    appimage_paths = [record_value(record, "path", "name") for record in appimages]
+    custom_bin_paths = [record_value(record, "path", "name") for record in custom_bins]
 
     if not confirm_phase(
-        "Phase 3: Sandboxed Apps",
+        "Phase 3: User Applications",
         [
-            f"Install {len(flatpak_apps)} Flatpak app(s): {flatpak_preview or '(none)'}",
-            f"Install {len(pipx_apps)} pipx app(s): {pipx_preview or '(none)'}",
-            "Each app will be installed independently so failures can be reported and restore can continue.",
+            f"Install {len(flatpak_apps)} Flatpak app(s): {preview_list(flatpak_apps)}",
+            f"Install {len(pipx_apps)} pipx app(s): {preview_list(pipx_apps)}",
+            f"Install {len(pip_user_apps)} user pip package(s): {preview_list(pip_user_apps)}",
+            f"Install {len(cargo_apps)} cargo package(s): {preview_list(cargo_apps)}",
+            f"Install {len(npm_global_apps)} npm global package(s): {preview_list(npm_global_apps)}",
+            f"Install {len(snap_apps)} Snap app(s): {preview_list(snap_apps)}",
+            f"Reference {len(appimage_paths)} AppImage file(s): {preview_list(appimage_paths)}",
+            f"Reference {len(custom_bin_paths)} custom user binary file(s): {preview_list(custom_bin_paths)}",
+            "Package-manager apps will be installed independently; local binary/AppImage paths are reported for manual copy.",
         ],
     ):
         return
@@ -428,6 +676,39 @@ def phase_sandboxed_apps(flatpak_apps: list[str], pipx_apps: list[str]) -> None:
                 install_one(["pipx", "install", app], f"pipx install {app}")
         else:
             warning("Skipping pipx restores because pipx is unavailable.")
+
+    if pip_user_apps:
+        if require_command("python3"):
+            for package in pip_user_apps:
+                install_one(["python3", "-m", "pip", "install", "--user", package], f"pip user install {package}")
+        else:
+            warning("Skipping user pip package restores because python3 is unavailable.")
+
+    if cargo_apps:
+        if require_command("cargo"):
+            for app in cargo_apps:
+                install_one(["cargo", "install", app], f"cargo install {app}")
+        else:
+            warning("Skipping cargo restores because cargo is unavailable.")
+
+    if npm_global_apps:
+        if require_command("npm"):
+            for package in npm_global_apps:
+                install_one(["npm", "install", "-g", package], f"npm global install {package}")
+        else:
+            warning("Skipping npm global restores because npm is unavailable.")
+
+    if snap_apps:
+        if require_command("snap"):
+            for app in snap_apps:
+                install_one(sudo_prefix() + ["snap", "install", app], f"Snap install {app}")
+        else:
+            warning("Skipping Snap restores because snap is unavailable.")
+
+    for path in appimage_paths:
+        warning(f"AppImage must be copied manually: {path}")
+    for path in custom_bin_paths:
+        warning(f"Custom user binary must be copied manually: {path}")
 
 
 def restore_dconf(dconf_dump: str) -> None:
@@ -498,24 +779,29 @@ def restore(manifest_path: Path) -> None:
         error(f"Could not read manifest {manifest_path}: {exc}")
         sys.exit(1)
 
-    packages = manifest.get("dnf_userinstalled_packages", [])
-    flatpak_apps = manifest.get("flatpak_apps", [])
-    pipx_apps = manifest.get("pipx_apps", [])
-
-    if not isinstance(packages, list):
-        warning("Manifest DNF package list is invalid; treating as empty.")
-        packages = []
-    if not isinstance(flatpak_apps, list):
-        warning("Manifest Flatpak app list is invalid; treating as empty.")
-        flatpak_apps = []
-    if not isinstance(pipx_apps, list):
-        warning("Manifest pipx app list is invalid; treating as empty.")
-        pipx_apps = []
+    packages = restore_packages_from_manifest(manifest, "dnf", "dnf_userinstalled_packages")
+    flatpak_apps = restore_packages_from_manifest(manifest, "flatpak", "flatpak_apps")
+    pipx_apps = restore_packages_from_manifest(manifest, "pipx", "pipx_apps")
+    pip_user_apps = restore_packages_from_manifest(manifest, "pip_user", "pip_user_apps")
+    cargo_apps = restore_packages_from_manifest(manifest, "cargo", "cargo_apps")
+    npm_global_apps = restore_packages_from_manifest(manifest, "npm_global", "npm_global_apps")
+    snap_apps = restore_packages_from_manifest(manifest, "snap", "snap_apps")
+    appimages = restore_records_from_manifest(manifest, "appimages")
+    custom_bins = restore_records_from_manifest(manifest, "custom_bins")
 
     info(f"Loaded manifest: {manifest_path}")
     phase_environment_setup()
-    phase_dnf_packages([str(item) for item in packages])
-    phase_sandboxed_apps([str(item) for item in flatpak_apps], [str(item) for item in pipx_apps])
+    phase_dnf_packages(packages)
+    phase_user_applications(
+        flatpak_apps,
+        pipx_apps,
+        pip_user_apps,
+        cargo_apps,
+        npm_global_apps,
+        snap_apps,
+        appimages,
+        custom_bins,
+    )
     phase_settings_and_dotfiles(manifest)
     success("Restore workflow finished.")
 
